@@ -403,7 +403,11 @@ struct NASRProcessor {
       length: length.converted(to: .meters).value,
       takeoffRun: end.TORA?.converted(to: .meters).value,
       takeoffDistance: end.TODA?.converted(to: .meters).value,
-      landingDistance: end.LDA?.converted(to: .meters).value,
+      landingDistance: LandingDistance.available(
+        declared: end.LDA?.converted(to: .meters).value,
+        length: length.converted(to: .meters).value,
+        displacedThreshold: displacedThresholdDistance
+      ),
       surfaceType: Self.deriveSurfaceType(from: runway).rawValue,
       reciprocalName: reciprocalName,
       thresholdLatitude: thresholdLatitude,

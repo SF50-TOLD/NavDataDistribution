@@ -1,5 +1,22 @@
 # Change Log
 
+## [Unreleased]
+
+A problem with a source other than the FAA no longer stops or thins out a
+release. An open flightmaps region that has not been published, or that lost more
+than a tenth of its aerodromes, uses its previous cycle, and the source's edition
+names those countries. OurAirports data that cannot be loaded, or that lost more
+than a tenth of its airports, is taken from the previous database, passed with
+`--previous`. `NavDataProcessor` takes it as a `PreviousDataset`. Each fallback or
+missing source is listed in `<cycle>.gaps.json`.
+
+A runway end with a displaced threshold and no declared landing distance is given
+the length beyond the threshold. It had none, which the app reads as the full
+length of the runway.
+
+A release that failed is retried every six hours, and one with gaps is rebuilt
+during the first week of its cycle until its sources have published.
+
 ## [3.0.0] - 2026-10-31
 
 **Breaking:** airport `recordID`s are namespaced keys taken from each airport's most

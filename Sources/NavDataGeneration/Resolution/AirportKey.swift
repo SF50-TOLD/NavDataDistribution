@@ -13,6 +13,26 @@ enum AirportKey {
   static func ourAirports(_ id: String) -> String { "OA:\(id)" }
   static func openFlightmaps(region: String, code: String) -> String { "OFM:\(region):\(code)" }
 
+  /// The OurAirports id a key made by ``ourAirports(_:)`` holds.
+  static func ourAirportsID(in key: String) -> String? {
+    guard case let parts = components(of: key), parts.count == 2, parts[0] == "OA" else {
+      return nil
+    }
+    return parts[1]
+  }
+
+  /// The code a key made by ``national(country:code:)`` holds.
+  static func nationalCode(in key: String) -> String? {
+    guard case let parts = components(of: key), parts.count == 3, parts[0] == "LOC" else {
+      return nil
+    }
+    return parts[2]
+  }
+
+  private static func components(of key: String) -> [String] {
+    key.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+  }
+
   /// The code, if it has the shape of an ICAO location indicator.
   static func ICAOIndicator(_ code: String?) -> String? {
     guard let code, code.count == ICAOIndicatorLength,

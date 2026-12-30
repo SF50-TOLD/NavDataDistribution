@@ -73,6 +73,10 @@ public struct NavDataProcessor: Sendable {
   /// Directory where output files will be written.
   let outputLocation: URL
 
+  /// The database published before this one, whose OurAirports data stands in if the current
+  /// data can't be used.
+  let previous: PreviousDataset?
+
   /// Logger for status messages and errors.
   let logger: Logger
 
@@ -85,16 +89,26 @@ public struct NavDataProcessor: Sendable {
   /// - Parameters:
   ///   - cycle: The NASR cycle to generate.
   ///   - outputLocation: Directory where the `<cycle>.plist.lzma` file will be written.
+  ///   - previous: The database published before this one, if there is one.
   ///   - logger: Logger for status messages and errors.
-  public init(cycle: SwiftNASR.Cycle, outputLocation: URL, logger: Logger) {
+  public init(
+    cycle: SwiftNASR.Cycle,
+    outputLocation: URL,
+    previous: PreviousDataset? = nil,
+    logger: Logger
+  ) {
     self.cycle = cycle
     self.outputLocation = outputLocation
+    self.previous = previous
     self.logger = logger
   }
 
   // MARK: - Main Processing Pipeline
 
   /// Executes the complete data processing pipeline.
+  ///
+  /// NASR, CIFP, and DOF data must load. Problems with any other source only leave gaps, which are
+  /// written to `<cycle>.gaps.json` as an array of sentences, empty when there are none.
   /// - Returns: The URL of the written `<cycle>.plist.lzma` file.
   @discardableResult
   public func process() async throws -> URL {
@@ -163,6 +177,7 @@ public struct NavDataProcessor: Sendable {
       filename: "\(cycle)",
       dataDescription: "airport and obstacle"
     )
+    try write(loadedData.gaps)
     await reportProgress(100, String(localized: "Complete!"))
 
     let airportCount = loadedData.airports.count
@@ -188,6 +203,7 @@ public struct NavDataProcessor: Sendable {
     logger.notice("Initializing timezone lookup database…")
     await reportProgress(0, String(localized: "Initializing…"))
     let timezoneLookup = try SwiftTimeZoneLookup()
+    var gaps = [String]()
 
     try Task.checkCancellation()
 
@@ -209,10 +225,7 @@ public struct NavDataProcessor: Sendable {
     let ourAirportsSpan = Self.ourAirportsEnd - Self.nasrEnd
     logger.notice("Loading OurAirports data…")
     await reportProgress(Self.nasrEnd, String(localized: "Loading OurAirports data…"))
-    let ourAirportsLoader = OurAirportsLoader(logger: logger)
-    let (ourAirports, ourAirportsLastUpdated) = try await ourAirportsLoader.loadAirports {
-      completed,
-      total in
+    let ourAirports = try await loadOurAirports { completed, total in
       let mapped = Self.nasrEnd + Int64(Double(completed) / Double(total) * Double(ourAirportsSpan))
       await self.reportProgress(mapped, String(localized: "Loading OurAirports data…"))
     }
@@ -255,6 +268,7 @@ public struct NavDataProcessor: Sendable {
         """
       )
       nameResolver = .init(charts: [:], departureNames: nasrResult.departureNames)
+      gaps.append("d-TPP data is missing, so approaches have generated names.")
     }
     await reportProgress(Self.dtppEnd, String(localized: "Loading d-TPP chart data…"))
 
@@ -287,7 +301,7 @@ public struct NavDataProcessor: Sendable {
     )
     let mergedAirports = await mergeAirports(
       NASRAirports: nasrResult.airports,
-      records: ourAirports + supplementary.airports,
+      records: ourAirports.records + supplementary.airports,
       timezoneLookup: timezoneLookup,
       cifpData: cifpResult.data,
       cifpProcessor: cifpProcessor,
@@ -309,16 +323,53 @@ public struct NavDataProcessor: Sendable {
 
     return LoadedData(
       airports: mergedAirports,
-      ourAirportsLastUpdated: ourAirportsLastUpdated,
+      ourAirportsLastUpdated: ourAirports.lastUpdated,
       cifpCycle: cifpResult.cycle,
       dofCycle: dofResult.cycle,
       obstacles: obstacles,
       navaids: navaids,
-      supplementarySources: supplementary.sources
+      supplementarySources: supplementary.sources,
+      gaps: gaps + ourAirports.gaps + supplementary.gaps
     )
   }
 
+  /// Loads OurAirports, or the previous database's OurAirports data if the current data can't be
+  /// loaded or has lost airports. With neither, the FAA's airports are still published.
+  private func loadOurAirports(
+    onProgress: @escaping @Sendable (Int, Int) async -> Void
+  ) async throws -> OurAirportsData {
+    do {
+      let (records, lastUpdated) = try await OurAirportsLoader(logger: logger)
+        .loadAirports(onProgress: onProgress)
+      guard !records.isEmpty, previous?.isRetained(in: records) ?? true else {
+        throw OurAirportsLoaderError.airportsMissing
+      }
+      return OurAirportsData(records: records, lastUpdated: lastUpdated)
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      logger.warning(
+        "Could not use the current OurAirports data: \(detailedDescription(of: error))"
+      )
+      guard let previous else {
+        return OurAirportsData(gaps: ["OurAirports data is missing."])
+      }
+      return OurAirportsData(
+        records: previous.ourAirports,
+        lastUpdated: previous.ourAirportsLastUpdated,
+        gaps: ["OurAirports data is from the previous database."]
+      )
+    }
+  }
+
   // MARK: - File Output
+
+  /// Writes what is missing from the database, or taken from an earlier edition.
+  private func write(_ gaps: [String]) throws {
+    for gap in gaps { logger.warning("\(gap)") }
+    try JSONEncoder().encode(gaps)
+      .write(to: outputLocation.appendingPathComponent("\(cycle).gaps.json"))
+  }
 
   /// Writes data to plist and compresses with XZ/LZMA.
   private func writeAndCompressData<T: Encodable>(
@@ -430,10 +481,10 @@ public struct NavDataProcessor: Sendable {
       let AIRAC = CIFPCycle ?? SwiftCIFP.Cycle.cycle(for: effectiveDate)
     else {
       logger.warning("No AIRAC cycle for \(cycle); continuing without supplementary data")
-      return SupplementaryData()
+      return SupplementaryData(gaps: ["Data for the AIRAC cycle is missing."])
     }
     return try await SupplementaryDataLoader(logger: logger)
-      .load(AIRAC: AIRAC.id, effectiveDate: effectiveDate)
+      .load(AIRAC: AIRAC.id, previousAIRAC: AIRAC.previous?.id, effectiveDate: effectiveDate)
   }
 
   // MARK: - Navaid Extraction
@@ -475,5 +526,13 @@ public struct NavDataProcessor: Sendable {
     let obstacles: [AirportDataCodable.ObstacleCodable]
     let navaids: [NavaidCodable]?
     let supplementarySources: [AirportDataCodable.SupplementarySource]
+    let gaps: [String]
+  }
+
+  /// The OurAirports records to use, and when they were retrieved.
+  private struct OurAirportsData {
+    var records = [SourceAirport]()
+    var lastUpdated: Date?
+    var gaps = [String]()
   }
 }
