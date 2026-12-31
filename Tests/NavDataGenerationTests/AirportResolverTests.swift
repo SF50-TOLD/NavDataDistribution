@@ -237,6 +237,24 @@ struct `Golden records` {
     #expect(airport.runways.only?.takeoffRun == 3500)
   }
 
+  @Test(arguments: [(nil, 1200), (1400, 1400)] as [(Double?, Double)])
+  func `offers only the runway beyond a displaced threshold for landing, unless declared`(
+    declared: Double?,
+    expected: Double
+  ) throws {
+    let end = SourceRunwayEnd(
+      name: "09",
+      trueHeading: 90,
+      length: 1500,
+      displacedThresholdDistance: 300,
+      landingDistance: declared
+    )
+    let airport = try airport([
+      F.record(.ourAirports, ICAO: "EDXY", ourAirportsID: "1", runwayEnds: [end])
+    ])
+    #expect(airport.runways.only?.landingDistance == expected)
+  }
+
   @Test
   func `uses a NASR record as is, under its new key`() throws {
     let resolved = try #require(F.resolve(NASR: [F.NASR()], []).airports.only)

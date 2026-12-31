@@ -7,6 +7,32 @@ import StreamingCSV
   import FoundationNetworking
 #endif
 
+/// Errors that keep the current OurAirports data from being used.
+enum OurAirportsLoaderError: LocalizedError, DownloadStatusReporting {
+  case downloadFailed(URL, statusCode: Int)
+  case airportsMissing
+
+  var downloadStatusCode: Int? {
+    guard case let .downloadFailed(_, statusCode) = self else { return nil }
+    return statusCode
+  }
+
+  var errorDescription: String? {
+    String(localized: "OurAirports data could not be loaded.")
+  }
+
+  var failureReason: String? {
+    switch self {
+      case let .downloadFailed(url, statusCode):
+        String(
+          localized: "Downloading “\(url.absoluteString)” failed with HTTP status \(statusCode)."
+        )
+      case .airportsMissing:
+        String(localized: "Many airports in the previous data are missing from the current data.")
+    }
+  }
+}
+
 /// Downloads and parses airport data from the OurAirports database.
 ///
 /// ``OurAirportsLoader`` fetches CSV data from OurAirports (a community-maintained
@@ -46,6 +72,14 @@ struct OurAirportsLoader {
   }
 
   // MARK: - Type Methods
+
+  private static func data(from url: URL) async throws -> Data {
+    let (data, response) = try await URLSession.shared.data(from: url)
+    if let response = response as? HTTPURLResponse, !(200..<300).contains(response.statusCode) {
+      throw OurAirportsLoaderError.downloadFailed(url, statusCode: response.statusCode)
+    }
+    return data
+  }
 
   /// Parses airports and runways data from CSV bytes.
   private static func parseAirports(
@@ -210,12 +244,12 @@ struct OurAirportsLoader {
       // Download CSV files
       let airportsData = try await signposter.withInterval("download OurAirports airports CSV") {
         try await withRetries(logger: logger) {
-          try await URLSession.shared.data(from: Self.airportsURL).0
+          try await Self.data(from: Self.airportsURL)
         }
       }
       let runwaysData = try await signposter.withInterval("download OurAirports runways CSV") {
         try await withRetries(logger: logger) {
-          try await URLSession.shared.data(from: Self.runwaysURL).0
+          try await Self.data(from: Self.runwaysURL)
         }
       }
       await onProgress?(1, 2)

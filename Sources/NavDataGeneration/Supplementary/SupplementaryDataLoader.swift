@@ -9,10 +9,14 @@ struct SupplementaryData: Sendable {
   var obstacles = [[AirportDataCodable.ObstacleCodable]]()
   var sources = [AirportDataCodable.SupplementarySource]()
 
+  /// What is missing or taken from an earlier edition, one sentence each.
+  var gaps = [String]()
+
   mutating func add(_ other: Self) {
     airports += other.airports
     obstacles += other.obstacles
     sources += other.sources
+    gaps += other.gaps
   }
 }
 
@@ -21,8 +25,8 @@ struct SupplementaryData: Sendable {
  open flightmaps, the UK AIP and obstacle data sets, Sweden's threshold and obstacle
  feed, and the Austrian and Swiss obstacle data sets.
 
- Each source is optional: one that fails to load is logged and left out, and the
- others still contribute.
+ Each source is optional: one that fails to load is logged, reported as a gap, and left
+ out, and the others still contribute.
  */
 struct SupplementaryDataLoader {
   let logger: Logger
@@ -30,13 +34,19 @@ struct SupplementaryDataLoader {
   /// Loads every source concurrently.
   /// - Parameters:
   ///   - AIRAC: The AIRAC cycle identifier (`yymm`).
+  ///   - previousAIRAC: The identifier of the cycle before it.
   ///   - effectiveDate: The date the cycle takes effect.
-  func load(AIRAC: String, effectiveDate: Date) async throws -> SupplementaryData {
+  func load(AIRAC: String, previousAIRAC: String?, effectiveDate: Date) async throws
+    -> SupplementaryData
+  {
     let download = SupplementaryDownload(logger: logger)
     let loaders: [(name: String, load: @Sendable () async throws -> SupplementaryData)] = [
       (
         "open flightmaps",
-        { try await OpenFlightmapsSource(download: download, logger: logger).load(AIRAC: AIRAC) }
+        {
+          try await OpenFlightmapsSource(download: download, logger: logger)
+            .load(AIRAC: AIRAC, previousAIRAC: previousAIRAC)
+        }
       ),
       (
         "NATS",
@@ -64,7 +74,7 @@ struct SupplementaryDataLoader {
             throw CancellationError()
           } catch {
             logger.warning("Could not load \(name) data; continuing without it: \(error)")
-            return SupplementaryData()
+            return SupplementaryData(gaps: ["\(name) data is missing."])
           }
         }
       }
@@ -108,22 +118,39 @@ struct OpenFlightmapsSource {
     return baseURL.appending(path: "\(AIRAC)/ofmx/\(folder)/latest/isolated/ofmx_\(code).ofmx")
   }
 
-  func load(AIRAC: String) async throws -> SupplementaryData {
-    let airports = try await withThrowingTaskGroup(of: [SourceAirport].self) { group in
+  /// The cycle used, naming the countries whose data is from the previous one.
+  private static func edition(of regions: [Region], AIRAC: String, previousAIRAC: String?)
+    -> String
+  {
+    let countries = regions.filter { $0.edition == .previous }.map(\.country)
+    guard let previousAIRAC, !countries.isEmpty else { return "AIRAC \(AIRAC)" }
+    return "AIRAC \(AIRAC) (\(countries.joined(separator: ", ")): \(previousAIRAC))"
+  }
+
+  func load(AIRAC: String, previousAIRAC: String?) async throws -> SupplementaryData {
+    let regions = try await withThrowingTaskGroup(of: Region.self) { group in
       var pending = Self.regions.sorted { $0.key < $1.key }.makeIterator()
       func next() {
         guard let (folder, country) = pending.next() else { return }
-        group.addTask { await self.loadRegion(folder: folder, country: country, AIRAC: AIRAC) }
+        group.addTask {
+          await self.loadRegion(
+            folder: folder,
+            country: country,
+            AIRAC: AIRAC,
+            previousAIRAC: previousAIRAC
+          )
+        }
       }
       for _ in 0..<Self.concurrentDownloads { next() }
 
-      var airports = [SourceAirport]()
-      while let regionAirports = try await group.next() {
-        airports += regionAirports
+      var regions = [Region]()
+      while let region = try await group.next() {
+        regions.append(region)
         next()
       }
-      return airports
+      return regions.sorted { $0.country < $1.country }
     }
+    let airports = regions.flatMap(\.airports)
     guard !airports.isEmpty else {
       throw SupplementarySourceError.editionNotFound(source: "open flightmaps")
     }
@@ -135,17 +162,42 @@ struct OpenFlightmapsSource {
         .init(
           name: "open flightmaps",
           source: .openFlightmaps,
-          edition: "AIRAC \(AIRAC)",
+          edition: Self.edition(of: regions, AIRAC: AIRAC, previousAIRAC: previousAIRAC),
           retrieved: .now,
           attribution: String(localized: "Contains data from the open flightmaps database."),
           licenseURL: Self.licenseURL,
           feedbackURL: Self.feedbackURL
         )
-      ]
+      ],
+      gaps: regions.compactMap(\.gap)
     )
   }
 
-  private func loadRegion(folder: String, country: String, AIRAC: String) async -> [SourceAirport] {
+  private func loadRegion(
+    folder: String,
+    country: String,
+    AIRAC: String,
+    previousAIRAC: String?
+  ) async -> Region {
+    async let current = airports(folder: folder, country: country, AIRAC: AIRAC)
+    async let previous = airports(folder: folder, country: country, AIRAC: previousAIRAC)
+    let editions = await (current: current, previous: previous)
+    let edition = RegionEdition(
+      current: editions.current?.count,
+      previous: editions.previous?.count
+    )
+    return switch edition {
+      case .current: Region(country: country, edition: edition, airports: editions.current ?? [])
+      case .previous: Region(country: country, edition: edition, airports: editions.previous ?? [])
+      case .unavailable: Region(country: country, edition: edition, airports: [])
+    }
+  }
+
+  /// A region's aerodromes in one cycle, or `nil` if they can't be loaded.
+  private func airports(folder: String, country: String, AIRAC: String?) async
+    -> [SourceAirport]?
+  {
+    guard let AIRAC else { return nil }
     do {
       let data = try await download.data(from: Self.snapshotURL(AIRAC: AIRAC, folder: folder))
       let dataset = try AIXMDataset(data: data)
@@ -161,8 +213,24 @@ struct OpenFlightmapsSource {
         )
       }
     } catch {
-      logger.warning("Could not load open flightmaps region \(folder): \(error)")
-      return []
+      logger.warning("Could not load open flightmaps region \(folder) for \(AIRAC): \(error)")
+      return nil
+    }
+  }
+
+  /// One region's aerodromes, and the cycle they are from.
+  private struct Region {
+    let country: String
+    let edition: RegionEdition
+    let airports: [SourceAirport]
+
+    /// Why the region isn't as the current cycle has it, if it isn't.
+    var gap: String? {
+      switch edition {
+        case .current: nil
+        case .previous: "open flightmaps data for \(country) is from the previous cycle."
+        case .unavailable: "open flightmaps data for \(country) is missing."
+      }
     }
   }
 }
@@ -247,7 +315,12 @@ struct NATSSource {
           licenseURL: Self.pageURL,
           feedbackURL: nil
         )
-      ]
+      ],
+      gaps: aerodromes.date < DatedLinks.stamp(effectiveDate)
+        ? [
+          "NATS has not published the current UK AIP data set; its \(aerodromes.date) edition is used."
+        ]
+        : []
     )
   }
 }

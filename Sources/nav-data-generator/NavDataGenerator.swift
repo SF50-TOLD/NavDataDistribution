@@ -49,6 +49,15 @@ struct NavDataGenerator: AsyncParsableCommand {
   )
   var output = FileManager.default.currentDirectoryPath
 
+  @Option(
+    name: .long,
+    help: """
+      The previous cycle's compressed data file. Its OurAirports data is used if the current \
+      OurAirports data can't be.
+      """
+  )
+  var previous: String?
+
   @Flag(
     name: .long,
     help: "Print the resolved cycle identifier and exit without running the pipeline."
@@ -103,6 +112,18 @@ struct NavDataGenerator: AsyncParsableCommand {
     FileHandle.standardError.write(Data("Error: \(detailedDescription(of: error))\n".utf8))
   }
 
+  /// Reads the previous database, if one was given. It is only a fallback, so one that can't be
+  /// read doesn't stop the build.
+  private func loadPrevious(logger: Logger) -> PreviousDataset? {
+    guard let previous else { return nil }
+    do {
+      return try PreviousDataset(contentsOf: URL(fileURLWithPath: previous))
+    } catch {
+      logger.warning("Could not read the previous database: \(detailedDescription(of: error))")
+      return nil
+    }
+  }
+
   private func generate() async throws {
     LoggingSystem.bootstrap { label in
       var handler = StreamLogHandler.standardOutput(label: label)
@@ -126,6 +147,7 @@ struct NavDataGenerator: AsyncParsableCommand {
     var processor = NavDataProcessor(
       cycle: resolvedCycle,
       outputLocation: outputURL,
+      previous: loadPrevious(logger: logger),
       logger: logger
     )
     processor.onProgress = { completed, description in

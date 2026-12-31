@@ -2,20 +2,26 @@ name: Publish Nav Data
 
 on:
   schedule:
-    # Wednesdays at 09:00 UTC, but only acts the day before each AIRAC cycle
-    # takes effect (always a Wednesday, since cycles take effect on Thursdays):
-    # it cuts that cycle's release then, so its continuously-updated
-    # OurAirports data is fresh. Every other run is a no-op. Idempotent.
-    - cron: "0 9 * * 3"
+    # A cycle's release is cut the day before the cycle takes effect, so its
+    # continuously-updated OurAirports data is fresh. Later runs retry a
+    # release that failed, and one with gaps until the missing sources have
+    # published. Every other run is a no-op.
+    - cron: "0 3,9,15,21 * * *"
   workflow_dispatch:
     inputs:
       cycle:
-        description: "Cycle to generate: current, next, or YYYY-MM-DD. Blank = current and next."
+        description: "Cycle to generate (YYYY-MM-DD). Blank = whichever is due."
         required: false
         default: ""
+      replace:
+        description: "Replace the cycle's release if it exists."
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  # An issue stays open while the published database has gaps.
+  issues: write
 
 concurrency:
   group: publish-nav-data
@@ -26,45 +32,30 @@ jobs:
     name: Check whether a release is due
     runs-on: ubuntu-latest
     outputs:
-      due: ${{ steps.due.outputs.due }}
+      cycle: ${{ steps.due.outputs.cycle }}
     steps:
+      - uses: actions/checkout@v7.0.1
       - name: Check whether a release is due
         id: due
         env:
           GH_TOKEN: ${{ github.token }}
-          # There is no checkout here for gh to read the repository from.
-          GH_REPO: ${{ github.repository }}
-          DISPATCH_CYCLE: ${{ github.event.inputs.cycle }}
+          # Pass the (maintainer-only) dispatch input via env, never inline, to
+          # keep it out of the shell command line.
+          DISPATCH_CYCLE: ${{ inputs.cycle }}
         run: |
           set -euo pipefail
-
-          # A release is due when tomorrow is the effective date of an AIRAC
-          # cycle, 28 days apart from SwiftNASR's Cycle.datum, and that
-          # cycle's release does not exist yet. An explicit dispatch request
-          # always proceeds.
-          airac_datum=2020-12-03
-          tomorrow="$(date -u -d tomorrow +%F)"
-          days_since_datum=$(( ($(date -u -d "$tomorrow" +%s) - $(date -u -d "$airac_datum" +%s)) / 86400 ))
-
-          if [ -n "$DISPATCH_CYCLE" ]; then
-            echo "Manual request for cycle $DISPATCH_CYCLE."
-            due=true
-          elif (( days_since_datum < 0 || days_since_datum % 28 != 0 )); then
-            echo "Tomorrow ($tomorrow) is not an AIRAC effective date; nothing to do."
-            due=false
-          elif gh release view "$tomorrow" >/dev/null 2>&1; then
-            echo "Release $tomorrow already exists; nothing to do."
-            due=false
-          else
-            echo "Cycle $tomorrow takes effect tomorrow and has no release."
-            due=true
+          if [[ -n "$DISPATCH_CYCLE" && ! "$DISPATCH_CYCLE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error::Cycle must be a date (YYYY-MM-DD)."
+            exit 1
           fi
-          echo "due=$due" >> "$GITHUB_OUTPUT"
+          cycle="${DISPATCH_CYCLE:-$(.github/scripts/due-cycle.sh)}"
+          echo "Cycle due: ${cycle:-none}"
+          echo "cycle=$cycle" >> "$GITHUB_OUTPUT"
 
   publish:
     name: Generate and publish
     needs: probe
-    if: needs.probe.outputs.due == 'true'
+    if: needs.probe.outputs.cycle != ''
     # Runs on the ubuntu-latest host (not a container) so the preinstalled `gh` CLI is
     # available for publishing releases.
     runs-on: ubuntu-latest
@@ -88,45 +79,9 @@ jobs:
           key: swiftpm-release-ubuntu-latest-swift6.4-${{ hashFiles('Package.resolved') }}
       - name: Build generator
         run: swift build -c release
-      - name: Publish cycles
+      - name: Publish the cycle
         env:
           GH_TOKEN: ${{ github.token }}
-          # Pass the (maintainer-only) dispatch input via env, never inline, to
-          # keep it out of the shell command line.
-          DISPATCH_CYCLE: ${{ github.event.inputs.cycle }}
-        run: |
-          set -euo pipefail
-
-          publish_cycle() {
-            selector="$1"
-            tag="$(swift run -c release nav-data-generator --print-cycle --cycle "$selector")"
-            if gh release view "$tag" >/dev/null 2>&1; then
-              echo "Release $tag already exists; skipping."
-              return 0
-            fi
-            echo "Generating cycle ${tag}"
-            rm -rf out && mkdir -p out
-            swift run -c release nav-data-generator --cycle "$selector" --output out
-            gh release create "$tag" "out/$tag.plist.lzma" \
-              --title "Nav Data $tag" \
-              --notes "Automated nav-data release for AIRAC cycle $tag."
-            echo "Published $tag."
-          }
-
-          if [ -n "$DISPATCH_CYCLE" ]; then
-            # Explicit manual request: publish exactly what was asked for.
-            publish_cycle "$DISPATCH_CYCLE"
-          else
-            # Cut the next cycle the day before it takes effect, so its
-            # continuously-updated OurAirports data is fresh. The FAA sources
-            # appear weeks earlier, but publishing then would bake in stale
-            # OurAirports data. The tag is the effective date (YYYY-MM-DD), so
-            # publish once "next" is effective tomorrow.
-            next_tag="$(swift run -c release nav-data-generator --print-cycle --cycle next)"
-            tomorrow="$(date -u -d tomorrow +%F)"
-            if [[ ! "$tomorrow" < "$next_tag" ]]; then
-              publish_cycle next
-            else
-              echo "Next cycle $next_tag is more than a day out (tomorrow $tomorrow); skipping."
-            fi
-          fi
+          CYCLE: ${{ needs.probe.outputs.cycle }}
+          REPLACE: ${{ inputs.replace }}
+        run: .github/scripts/publish-cycle.sh "$CYCLE"

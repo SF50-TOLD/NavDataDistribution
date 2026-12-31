@@ -72,10 +72,12 @@ private func isTransient(statusCode: Int?) -> Bool {
   return statusCode >= 500 || statusCode == 429
 }
 
+/// On Linux, a connection dropped partway through a download is reported as `.unknown`.
 private func isTransient(URLErrorCode code: URLError.Code) -> Bool {
   switch code {
     case .timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost,
-      .dnsLookupFailed, .notConnectedToInternet, .resourceUnavailable, .secureConnectionFailed:
+      .dnsLookupFailed, .notConnectedToInternet, .resourceUnavailable, .secureConnectionFailed,
+      .unknown:
       true
     default:
       false

@@ -195,9 +195,13 @@ struct GoldenRecordBuilder {
         \.takeoffDistance,
         maxShareOfLength: Self.maxTakeoffDistanceShareOfLength
       ),
-      landingDistance: declared(
-        \.landingDistance,
-        maxShareOfLength: Self.maxRunDistanceShareOfLength
+      landingDistance: LandingDistance.available(
+        declared: declared(
+          \.landingDistance,
+          maxShareOfLength: Self.maxRunDistanceShareOfLength
+        ),
+        length: length,
+        displacedThreshold: displacedThreshold
       ),
       surfaceType: (first(\.surface) ?? .turf).rawValue,
       reciprocalName: layoutEnd.reciprocalName,
