@@ -15,7 +15,8 @@ the length beyond the threshold. It had none, which the app reads as the full
 length of the runway.
 
 A release that failed is retried every six hours, and one with gaps is rebuilt
-during the first week of its cycle until its sources have published.
+during the first week of its cycle until its sources have published. On Linux, a
+download whose connection drops partway is now retried.
 
 ## [3.0.0] - 2026-10-31
 
